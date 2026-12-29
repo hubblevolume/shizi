@@ -6,12 +6,14 @@ use crate::bar;
 use crate::borrow;
 use crate::clipwatch::{self, PointerInfo};
 use crate::extensions::{self, Extension};
+use crate::history::{self, Health, History};
 use crate::icons::Glyph;
 use crate::lens::{self, Kind, Sample};
 use crate::mac::{
-    self, GlobalHotkey, Guess, Hotkey, Look, Panel, PanelContent, StatusCommand, StatusItem, Word,
+    self, GlobalHotkey, Guess, HistoryLine, Hotkey, Look, Panel, PanelContent, StatusCommand,
+    StatusItem, Word,
 };
-use crate::model::{self, applies, ActionId, ActionKey, HotkeyPreset, Settings};
+use crate::model::{self, applies, ActionId, ActionKey, AppPlace, HotkeyPreset, Place, Settings};
 use crate::prefs::{self, Prefs, Section};
 use crate::selectionwatch::{self, Change as SelectionChange, EditAction, Source};
 use crate::textops::{self, Count, TextOp};
@@ -293,6 +295,10 @@ pub struct PopBarApp {
     spelling: Option<DemoSpelling>,
     clip_watch: Option<clipwatch::Watcher>,
     own_clipboard: Option<i64>,
+    history: History,
+    /// What the menu of the status item knows: a revision of the history, and the places.
+    menu_history: Option<u64>,
+    menu_places: Option<Vec<AppPlace>>,
     panel: Option<Panel>,
     row_panel: Option<Panel>,
     float: Option<FloatBar>,
@@ -385,6 +391,11 @@ impl PopBarApp {
         }
         // Captures can start on a settings page instead of the home page.
         let section = screenshot.as_ref().and_then(|shot| shot.section);
+        let history = if screenshot.is_some() {
+            History::sample()
+        } else {
+            History::open(cc.egui_ctx.clone(), settings.history, settings.history_days)
+        };
         let hotkey = screenshot
             .is_none()
             .then(|| GlobalHotkey::new(cc.egui_ctx.clone()));
@@ -430,6 +441,9 @@ impl PopBarApp {
             spelling: None,
             clip_watch: None,
             own_clipboard: None,
+            history,
+            menu_history: None,
+            menu_places: None,
             panel: None,
             row_panel: None,
             float: None,
@@ -560,7 +574,7 @@ impl PopBarApp {
         if self.prefs.ai.finish_saving(&mut self.settings) {
             self.settings.save();
         }
-        if model::flush_settings() && crate::access::restart(answer.asked) {
+        if model::flush_settings() && self.save_history() && crate::access::restart(answer.asked) {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
         } else if answer.asked {
@@ -935,7 +949,8 @@ impl PopBarApp {
             (Section::Actions, "操作"),
             (Section::Extensions, "扩展"),
             (Section::Ai, "AI"),
-            (Section::Trigger, "触发与权限"),
+            (Section::History, "历史"),
+            (Section::Trigger, "触发"),
             (Section::Appearance, "外观"),
             (Section::Software, "软件"),
         ];
@@ -1442,7 +1457,11 @@ impl PopBarApp {
                     Some(_) => {
                         !self.settings.external_selection || !self.selection_authorized || secure
                     }
-                    None => !self.settings.external_clipboard || (secure && !vm),
+                    // A notice on its own shows nothing that was copied.
+                    None => {
+                        !float.choices.is_empty()
+                            && (!self.settings.external_clipboard || (secure && !vm))
+                    }
                 }
         }) {
             self.close_float();
@@ -1710,11 +1729,12 @@ impl PopBarApp {
     ) {
         self.close_second_row();
         let Some(float) = &mut self.float else { return };
+        let place = self.settings.place_in(mac::bundle_id(float.pid).as_deref());
         let pos = float_window_pos(
             float.anchor,
             content.size,
             float.screen,
-            look.below,
+            place,
             look.cfg.pointer_distance,
         );
         float.expires = expires;
@@ -1927,6 +1947,68 @@ impl PopBarApp {
         };
         let content = make(&message, &look, max_width(float.screen));
         self.present_float(ctx, content, &look, now + duration);
+    }
+
+    /// A few words where the pointer is, without a bar before them.
+    fn tell_at_pointer(&mut self, ctx: &Context, message: String, ok: bool, now: Instant) {
+        let Some(pointer) = clipwatch::pointer() else {
+            return;
+        };
+        let anchor = pointer_pos(pointer);
+        let pid = mac::foreground_pid().unwrap_or(0);
+        let screen = mac::work_area(anchor);
+        self.replace_float(FloatBar::new(String::new(), pid, None, anchor, screen, now));
+        self.show_float_notice(ctx, message, ok, now, Duration::from_millis(1800));
+    }
+
+    /// Put an item of the history on the clipboard, for this Mac only.
+    fn copy_from_history(&mut self, number: u32) -> Result<(), &'static str> {
+        let text = self.history.text(number).ok_or("这条历史已经不在了")?;
+        self.own_clipboard = Some(mac::copy_local(&text).ok_or("无法访问剪贴板")?);
+        Ok(())
+    }
+
+    /// Before the process ends. What could not be opened stays in memory only, and the
+    /// settings page has said so.
+    fn save_history(&self) -> bool {
+        self.history.flush(Duration::from_secs(3))
+    }
+
+    /// Hand the settings to the history, and to the menu what has changed.
+    fn sync_history(&mut self) {
+        const LINES: usize = 15;
+        let recording = self.settings.history;
+        self.history
+            .configure(recording, self.settings.history_days);
+        let Some(menu) = &self.status_item else {
+            return;
+        };
+        let revision = self.history.revision();
+        if self.menu_history != Some(revision) {
+            let lines: Vec<_> = self
+                .history
+                .items()
+                .iter()
+                .take(LINES)
+                .map(|item| HistoryLine {
+                    number: item.number,
+                    title: history::one_line(&item.text, 30),
+                    detail: item.text.chars().take(400).collect(),
+                })
+                .collect();
+            let note = match self.history.health() {
+                Health::Refused(_) | Health::Unreadable if recording => {
+                    "暂时只记在内存里，见“全部历史…”"
+                }
+                _ => "",
+            };
+            menu.set_history(recording, note, &lines);
+            self.menu_history = Some(revision);
+        }
+        if self.menu_places.as_ref() != Some(&self.settings.places) {
+            menu.set_places(&self.settings.places);
+            self.menu_places = Some(self.settings.places.clone());
+        }
     }
 
     /// Say that a text was replaced, with a button that takes it back.
@@ -2534,6 +2616,9 @@ impl eframe::App for PopBarApp {
         if !model::flush_settings() {
             eprintln!("popbar: the latest settings could not be written");
         }
+        if !self.save_history() {
+            eprintln!("popbar: the clipboard history could not be written");
+        }
     }
 
     /// The window surface is painted by `ui`; anything left over is the blur behind it.
@@ -2566,18 +2651,44 @@ impl eframe::App for PopBarApp {
                     if self.prefs.ai.finish_saving(&mut self.settings) {
                         self.settings.save();
                     }
-                    if model::flush_settings() || self.warned_unsaved {
+                    let settings = model::flush_settings();
+                    let history = self.save_history();
+                    if settings && history || self.warned_unsaved {
                         self.quitting = true;
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     } else {
                         self.warned_unsaved = true;
                         self.open_window(ctx);
                         self.toast = Some(Toast {
-                            text: "设置没能写入磁盘；再次退出将放弃更改".to_owned(),
+                            text: if settings {
+                                "剪贴板历史没能保存或清空；再次退出将放弃更改"
+                            } else {
+                                "设置没能写入磁盘；再次退出将放弃更改"
+                            }
+                            .to_owned(),
                             at: ctx.input(|i| i.time),
                             ok: false,
                         });
                     }
+                }
+                StatusCommand::HistoryPage => {
+                    self.go(Page::Settings(Section::History));
+                    self.open_window(ctx);
+                }
+                StatusCommand::HistoryToggle => {
+                    self.settings.history = !self.settings.history;
+                    self.settings.save();
+                }
+                StatusCommand::HistoryItem(number) => {
+                    let (message, ok) = match self.copy_from_history(number) {
+                        Ok(()) => ("已拷贝，按 ⌘V 粘贴".to_owned(), true),
+                        Err(message) => (message.to_owned(), false),
+                    };
+                    self.tell_at_pointer(ctx, message, ok, Instant::now());
+                }
+                StatusCommand::Place { app, name, below } => {
+                    self.settings.set_place(&app, &name, below);
+                    self.settings.save();
                 }
             }
         }
@@ -2611,9 +2722,11 @@ impl eframe::App for PopBarApp {
         } else {
             self.selection_watch = None;
         }
-        if self.settings.external_clipboard {
+        self.sync_history();
+        if self.settings.external_clipboard || self.settings.history {
             self.clip_watch
-                .get_or_insert_with(|| clipwatch::Watcher::spawn(ctx.clone()));
+                .get_or_insert_with(|| clipwatch::Watcher::spawn(ctx.clone(), self.history.clone()))
+                .report_copies(self.settings.external_clipboard);
         } else {
             self.clip_watch = None;
         }
@@ -2725,7 +2838,8 @@ impl eframe::App for PopBarApp {
                     let handled = self.prefs.cancel_reorder()
                         || section == Section::Appearance && self.prefs.cancel_spectrum()
                         || self.editing_setting
-                        || section == Section::Ai && self.prefs.ai.cancel();
+                        || section == Section::Ai && self.prefs.ai.cancel()
+                        || section == Section::History && self.prefs.history.cancel();
                     if !handled {
                         self.go(Page::Home);
                     }
@@ -2811,6 +2925,7 @@ impl eframe::App for PopBarApp {
                                     &mut self.prefs,
                                     &mut self.settings,
                                     &self.extensions,
+                                    &self.history,
                                     self.selection_authorized,
                                     self.status_item.is_some(),
                                     self.selection.is_some(),
@@ -2832,7 +2947,19 @@ impl eframe::App for PopBarApp {
                     self.apply_display_mode(&ctx, requested);
                 }
                 self.sync_hotkey(&ctx);
+                self.sync_history();
                 self.settings.save();
+            }
+            if let Some(number) = response.copy_item {
+                let (text, ok) = match self.copy_from_history(number) {
+                    Ok(()) => ("已拷贝", true),
+                    Err(message) => (message, false),
+                };
+                self.toast = Some(Toast {
+                    text: text.to_owned(),
+                    at: now,
+                    ok,
+                });
             }
             if let Some(key) = response.run {
                 self.perform_action(&ctx, key);
@@ -2931,7 +3058,8 @@ fn second_row_pos(
     )
 }
 
-fn float_window_pos(at: Pos2, win: Vec2, screen: Option<Rect>, below: bool, gap: f32) -> Pos2 {
+fn float_window_pos(at: Pos2, win: Vec2, screen: Option<Rect>, place: Place, gap: f32) -> Pos2 {
+    let below = place.below;
     let left = at.x - win.x / 2.0;
     let above = at.y - gap - win.y;
     let under = at.y + gap;
@@ -2943,7 +3071,11 @@ fn float_window_pos(at: Pos2, win: Vec2, screen: Option<Rect>, below: bool, gap:
     let top = screen.top() + margin;
     let bottom = (screen.bottom() - win.y - margin).max(top);
     if y < top || y > bottom {
-        let opposite = if below { above } else { under };
+        let opposite = if below {
+            above - place.reserve
+        } else {
+            under + place.reserve
+        };
         if (top..=bottom).contains(&opposite) {
             y = opposite;
         }
@@ -3487,14 +3619,15 @@ mod tests {
         whole(&home, &["建议"]);
         whole(&home, commands);
         app.spelling = None;
-        assert!(find(&home, "触发与权限").is_none(), "home has no settings");
+        assert!(find(&home, "触发").is_none(), "home has no settings");
 
         paint(&mut app, click(icon("设置")));
         assert_eq!(app.page, Page::Settings(Section::Actions));
         for (tab, section, content) in [
             ("扩展", Section::Extensions, "添加扩展…"),
             ("AI", Section::Ai, "添加接口"),
-            ("触发与权限", Section::Trigger, "跨 App 选中即弹出"),
+            ("历史", Section::History, "记录剪贴板"),
+            ("触发", Section::Trigger, "跨 App 选中即弹出"),
             ("外观", Section::Appearance, "配色模式"),
             ("软件", Section::Software, "恢复默认设置"),
             ("操作", Section::Actions, "搜索"),
@@ -3611,16 +3744,45 @@ mod tests {
         Rect::from_min_max(pos2(0.0, 32.0), pos2(1440.0, 860.0))
     }
 
+    fn side(below: bool) -> super::Place {
+        super::Place {
+            below,
+            reserve: 0.0,
+        }
+    }
+
+    #[test]
+    fn bar_leaves_room_for_a_quote_button_when_it_must_change_sides() {
+        let size = vec2(200.0, 28.0);
+        let place = |below| super::Place {
+            below,
+            reserve: 44.0,
+        };
+        let at = pos2(500.0, 500.0);
+        assert_eq!(
+            float_window_pos(at, size, Some(screen()), place(true), 10.0),
+            float_window_pos(at, size, Some(screen()), side(true), 10.0),
+        );
+        assert_eq!(
+            float_window_pos(pos2(500.0, 850.0), size, Some(screen()), place(true), 10.0),
+            pos2(400.0, 768.0)
+        );
+        assert_eq!(
+            float_window_pos(pos2(500.0, 42.0), size, Some(screen()), place(false), 10.0),
+            pos2(400.0, 96.0)
+        );
+    }
+
     #[test]
     fn bar_prefers_above_and_can_be_set_below() {
         let size = vec2(200.0, 28.0);
         let at = pos2(500.0, 500.0);
         assert_eq!(
-            float_window_pos(at, size, Some(screen()), false, 15.5),
+            float_window_pos(at, size, Some(screen()), side(false), 15.5),
             pos2(400.0, 456.5)
         );
         assert_eq!(
-            float_window_pos(at, size, Some(screen()), true, 15.5),
+            float_window_pos(at, size, Some(screen()), side(true), 15.5),
             pos2(400.0, 515.5)
         );
     }
@@ -3629,11 +3791,11 @@ mod tests {
     fn bar_flips_when_it_would_hit_the_menu_or_dock() {
         let size = vec2(200.0, 28.0);
         assert_eq!(
-            float_window_pos(pos2(500.0, 42.0), size, Some(screen()), false, 10.0),
+            float_window_pos(pos2(500.0, 42.0), size, Some(screen()), side(false), 10.0),
             pos2(400.0, 52.0)
         );
         assert_eq!(
-            float_window_pos(pos2(500.0, 850.0), size, Some(screen()), true, 10.0),
+            float_window_pos(pos2(500.0, 850.0), size, Some(screen()), side(true), 10.0),
             pos2(400.0, 812.0)
         );
     }
@@ -3644,7 +3806,7 @@ mod tests {
         let size = vec2(200.0, 28.0);
         let at = Pos2::new(-1410.0, -360.0);
         assert_eq!(
-            float_window_pos(at, size, Some(screen), false, 10.0),
+            float_window_pos(at, size, Some(screen), side(false), 10.0),
             pos2(-1434.0, -398.0)
         );
     }

@@ -1,5 +1,6 @@
 //! Inline preferences. The main window owns scrolling, persistence and action dispatch.
 mod ai;
+mod history;
 mod reorder;
 #[cfg(test)]
 mod reorder_tests;
@@ -8,6 +9,7 @@ mod spectrum;
 use crate::anim::{self, SpringConfig};
 use crate::bar::{self, BarItem};
 use crate::extensions::{Extension, ScriptKind};
+use crate::history::History;
 use crate::icons::{paint_glyph, Glyph};
 use crate::login::{self, LoginStatus};
 use crate::model::{ActionId, ActionKey, ColorMode, Glow, HotkeyPreset, SearchEngine, Settings};
@@ -25,6 +27,7 @@ pub enum Section {
     Actions,
     Extensions,
     Ai,
+    History,
     Trigger,
     Appearance,
     Software,
@@ -38,6 +41,8 @@ pub struct InlineResponse {
     pub refresh_extensions: bool,
     pub open_extensions_dir: bool,
     pub request_access: bool,
+    /// The item of the clipboard history to copy.
+    pub copy_item: Option<u32>,
 }
 
 #[derive(Default)]
@@ -55,6 +60,7 @@ pub struct Prefs {
     update_rx: Option<Receiver<String>>,
     update_message: Option<String>,
     pub ai: ai::AiPage,
+    pub history: history::HistoryPage,
 }
 
 impl Prefs {
@@ -218,6 +224,7 @@ pub fn page(
     prefs: &mut Prefs,
     settings: &mut Settings,
     extensions: &[Extension],
+    history: &History,
     selection_authorized: bool,
     status_available: bool,
     has_text: bool,
@@ -241,10 +248,13 @@ pub fn page(
                     add_extension: add,
                     refresh_extensions: refresh,
                     open_extensions_dir: open_dir,
-                    request_access: false,
+                    ..Default::default()
                 };
             }
             Section::Ai => out.changed = prefs.ai.show(ui, settings, pal),
+            Section::History => {
+                (out.changed, out.copy_item) = prefs.history.show(ui, settings, history, pal);
+            }
             Section::Trigger => {
                 (out.changed, out.request_access) =
                     trigger(ui, settings, selection_authorized, status_available, pal);
@@ -1186,7 +1196,9 @@ fn appearance(
         }
         rule(ui, pal);
         ui.columns(2, |cols| {
-            label(&mut cols[0], "弹出位置", pal);
+            label(&mut cols[0], "弹出位置", pal).on_hover_text(
+                "反重力、ChatGPT、DeepSeek Harness 和 Claude Cage 会自动避开它们的“引用”按钮。其他应用：先切到那个应用，再点菜单栏的拾字图标单独设置",
+            );
             let mut location = usize::from(settings.popup_under);
             if widgets::segmented(
                 &mut cols[0],
@@ -1227,6 +1239,7 @@ fn appearance(
                 pal,
             );
         });
+        changed |= own_places(ui, settings, pal);
         if prefs.spectrum.is_none() {
             rule(ui, pal);
             ui.horizontal(|ui| {
@@ -1239,6 +1252,56 @@ fn appearance(
         }
     });
     changed
+}
+
+/// The apps that have a side of their own, chosen in the menu of the status item.
+fn own_places(ui: &mut Ui, settings: &mut Settings, pal: &Palette) -> bool {
+    if settings.places.is_empty() {
+        return false;
+    }
+    rule(ui, pal);
+    minor(ui, "单独设置了弹出位置的应用", pal);
+    let mut change = None;
+    for place in &settings.places {
+        row(
+            ui,
+            212.0,
+            |ui| {
+                ui.horizontal(|ui| {
+                    let name = RichText::new(&place.name)
+                        .font(theme::label_font(theme::TEXT_LABEL))
+                        .color(pal.text);
+                    ui.add(egui::Label::new(name).truncate());
+                });
+            },
+            |ui| {
+                let name = format!("让“{}”恢复自动", place.name);
+                if bare_button(ui, Glyph::Close, &name, true, "", pal) {
+                    change = Some((place.clone(), None));
+                }
+                let mut location = usize::from(place.below);
+                let sides = ["选区上方", "选区下方"];
+                if widgets::segmented(ui, ("place", &place.app), &mut location, &sides, pal) {
+                    change = Some((place.clone(), Some(location == 1)));
+                }
+            },
+        );
+    }
+    let Some((place, below)) = change else {
+        return false;
+    };
+    match below {
+        // In place, so that the rows do not trade places under the pointer.
+        Some(below) => {
+            for own in &mut settings.places {
+                if own.app == place.app {
+                    own.below = below;
+                }
+            }
+        }
+        None => settings.set_place(&place.app, &place.name, None),
+    }
+    true
 }
 
 fn preview_well(ui: &mut Ui, settings: &Settings, extensions: &[Extension], pal: &Palette) {
@@ -1416,7 +1479,7 @@ fn software(
         if prefs.confirming_reset {
             minor(
                 ui,
-                "恢复默认设置？将重置动作顺序、启停、触发和外观，并删除 AI 接口、密钥和自定义命令；保留扩展文件及系统登录项。",
+                "恢复默认设置？将重置动作顺序、启停、触发和外观，停止记录剪贴板，并删除 AI 接口、密钥和自定义命令；保留已有的剪贴板历史、扩展文件及系统登录项。",
                 pal,
             );
             ui.horizontal(|ui| {
@@ -1426,7 +1489,11 @@ fn software(
                 if widgets::button(ui, "确认恢复", true, pal).clicked() {
                     let keyed = settings.ai.providers.iter().any(|p| !p.key_tail.is_empty());
                     prefs.ai.reset(ui.ctx(), keyed);
-                    *settings = Settings::fresh();
+                    // Fewer days would throw away part of the history that stays.
+                    *settings = Settings {
+                        history_days: settings.history_days,
+                        ..Settings::fresh()
+                    };
                     settings.sync_extensions(
                         &extensions
                             .iter()
@@ -1828,6 +1895,7 @@ mod tests {
                                 &mut prefs,
                                 &mut settings,
                                 &extensions,
+                                &History::sample(),
                                 false,
                                 true,
                                 true,
@@ -1861,6 +1929,7 @@ mod tests {
         for section in [
             Section::Actions,
             Section::Ai,
+            Section::History,
             Section::Trigger,
             Section::Appearance,
         ] {

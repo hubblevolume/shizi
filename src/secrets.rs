@@ -1,10 +1,11 @@
-//! API keys, kept in the macOS keychain and nowhere else.
+//! Secrets, kept in the macOS keychain and nowhere else: the API keys, and the key that the
+//! clipboard history is encrypted with.
 //!
-//! All keys share one keychain item: PopBar has no Apple developer signature, so macOS may
+//! All API keys share one keychain item: PopBar has no Apple developer signature, so macOS may
 //! ask for permission again after an update, and one item means one question.
 
 use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -31,13 +32,90 @@ pub fn memory_only() -> bool {
     cfg!(test) || MEMORY_ONLY.load(Ordering::Relaxed)
 }
 
-fn service() -> CString {
-    let name = if crate::PREVIEW_BUILD {
-        "com.popbar.app.preview.ai-keys"
+/// One item of the keychain.
+struct Slot {
+    service: &'static CStr,
+    account: &'static CStr,
+    /// The name macOS shows when it asks for permission.
+    label: &'static CStr,
+}
+
+const API_KEYS: Slot = Slot {
+    service: if crate::PREVIEW_BUILD {
+        c"com.popbar.app.preview.ai-keys"
     } else {
-        "com.popbar.app.ai-keys"
-    };
-    CString::new(name).expect("no NUL")
+        c"com.popbar.app.ai-keys"
+    },
+    account: c"api-keys",
+    label: c"PopBar AI 接口密钥",
+};
+
+const HISTORY_KEY: Slot = Slot {
+    service: if crate::PREVIEW_BUILD {
+        c"com.popbar.app.preview.history-key"
+    } else {
+        c"com.popbar.app.history-key"
+    },
+    account: c"history",
+    label: c"拾字 剪贴板历史密钥",
+};
+
+impl Slot {
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        let (mut bytes, mut length) = (std::ptr::null_mut(), 0usize);
+        let status = unsafe {
+            pb_secret_read(
+                self.service.as_ptr(),
+                self.account.as_ptr(),
+                &mut bytes,
+                &mut length,
+            )
+        };
+        if status == NOT_FOUND {
+            return Ok(None);
+        }
+        if status != 0 || bytes.is_null() {
+            return Err(explain(status));
+        }
+        let data = unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec();
+        unsafe { pb_secret_free(bytes, length) };
+        Ok(Some(data))
+    }
+
+    fn write(&self, data: &[u8]) -> Result<(), String> {
+        let status = unsafe {
+            pb_secret_write(
+                self.service.as_ptr(),
+                self.account.as_ptr(),
+                self.label.as_ptr(),
+                data.as_ptr(),
+                data.len(),
+            )
+        };
+        (status == 0).then_some(()).ok_or_else(|| explain(status))
+    }
+
+    fn delete(&self) -> Result<(), String> {
+        match unsafe { pb_secret_delete(self.service.as_ptr(), self.account.as_ptr()) } {
+            0 | NOT_FOUND => Ok(()),
+            status => Err(explain(status)),
+        }
+    }
+}
+
+/// The key of the clipboard history. May wait for the person to answer a keychain question.
+pub struct HistoryKey;
+
+impl crate::history::Keys for HistoryKey {
+    fn read(&self) -> Result<Option<Vec<u8>>, String> {
+        HISTORY_KEY.read()
+    }
+    fn write(&self, key: &[u8]) -> Result<(), String> {
+        HISTORY_KEY.write(key)
+    }
+    fn delete(&self) -> Result<(), String> {
+        HISTORY_KEY.delete()
+    }
 }
 
 fn explain(status: i32) -> String {
@@ -51,39 +129,20 @@ fn read() -> Result<Keys, String> {
     if memory_only() {
         return Ok(Keys::new());
     }
-    let service = service();
-    let (mut bytes, mut length) = (std::ptr::null_mut(), 0usize);
-    let status = unsafe { pb_secret_read(service.as_ptr(), &mut bytes, &mut length) };
-    if status == NOT_FOUND {
+    let Some(data) = API_KEYS.read()? else {
         return Ok(Keys::new());
-    }
-    if status != 0 || bytes.is_null() {
-        return Err(explain(status));
-    }
-    let data = unsafe { std::slice::from_raw_parts(bytes, length) };
-    let keys = serde_json::from_slice(data).map_err(|_| "钥匙串里的密钥记录已损坏".to_owned());
-    unsafe { pb_secret_free(bytes, length) };
-    keys
+    };
+    serde_json::from_slice(&data).map_err(|_| "钥匙串里的密钥记录已损坏".to_owned())
 }
 
 fn write(keys: &Keys) -> Result<(), String> {
     if memory_only() {
         return Ok(());
     }
-    let service = service();
-    let status = if keys.is_empty() {
-        match unsafe { pb_secret_delete(service.as_ptr()) } {
-            NOT_FOUND => 0,
-            status => status,
-        }
+    if keys.is_empty() {
+        API_KEYS.delete()
     } else {
-        let data = serde_json::to_vec(keys).map_err(|e| e.to_string())?;
-        unsafe { pb_secret_write(service.as_ptr(), data.as_ptr(), data.len()) }
-    };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(explain(status))
+        API_KEYS.write(&serde_json::to_vec(keys).map_err(|e| e.to_string())?)
     }
 }
 
@@ -140,11 +199,18 @@ pub fn clear() -> Result<(), String> {
 
 extern "C" {
     fn pb_secret_read(
-        service: *const std::ffi::c_char,
+        service: *const c_char,
+        account: *const c_char,
         bytes: *mut *mut u8,
         length: *mut usize,
     ) -> i32;
-    fn pb_secret_write(service: *const std::ffi::c_char, bytes: *const u8, length: usize) -> i32;
-    fn pb_secret_delete(service: *const std::ffi::c_char) -> i32;
+    fn pb_secret_write(
+        service: *const c_char,
+        account: *const c_char,
+        label: *const c_char,
+        bytes: *const u8,
+        length: usize,
+    ) -> i32;
+    fn pb_secret_delete(service: *const c_char, account: *const c_char) -> i32;
     fn pb_secret_free(bytes: *mut u8, length: usize);
 }

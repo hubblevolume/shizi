@@ -23,7 +23,7 @@ the menu-bar status item, Accessibility and clipboard APIs).
 ## Features
 
 - **Try a selection** — the window opens on a practice page with “书店” selected. Switch between editable text, link and email examples; each remembers its draft and selection for the session. A small label names the kind of text, and nine fixed commands light up to match what you select. Hover a disabled command to see what it needs. Reduce Motion keeps the cues without moving the icons.
-- **Settings** — the gear at the top right (or ⌘,) opens six separate pages: actions, extensions, AI, triggers, appearance and software. The back arrow or Esc returns to the practice page.
+- **Settings** — the gear at the top right (or ⌘,) opens seven separate pages: actions, extensions, AI, history, triggers, appearance and software. The back arrow or Esc returns to the practice page.
 - **Customize the cross-app toolbar** — in **设置 → 操作**, drag a command by its six-dot grip or name. Release at the insertion line to save; press Esc to cancel. Hold near the list edge to scroll, or select a row and use Option–↑/↓ or the arrow buttons. Row checkboxes only control visibility. The new order survives a restart and leaves the practice grid unchanged.
 - **Frosted-glass selection toolbar** — appears next to the cursor with macOS `NSVisualEffectView` vibrancy, a shared spring-sliding highlight pill across buttons, and key-press auto-dismissal.
 - **Nine built-in actions** — Search (with selectable Google / Bing / Baidu / DuckDuckGo / custom URL template), Open Link, Cut, Copy, Paste, Reveal in Finder, Dictionary, Email, Spelling.
@@ -31,6 +31,8 @@ the menu-bar status item, Accessibility and clipboard APIs).
 - **AI commands with your own interface** — translate, rewrite, summarize and explain, or up to eight commands with your own prompts. Works with any OpenAI- or Anthropic-compatible address: pick a preset (a local [Magpie](https://github.com/yetone/magpie) gateway, OpenAI, Anthropic, DeepSeek, Kimi, GLM, Qwen, SiliconFlow, OpenRouter, Ollama, LM Studio) or enter one, detect the protocol, load the model list and test it.
   - The answer streams into a glass window that names the host and model it was sent to. Replace, copy, stop, retry, or switch to another command for the same text. If a request fails, one button opens that interface in settings.
   - Optional `⌃⌥1` … `⌃⌥8` run the commands on the current selection without opening the bar (off by default). Without the Accessibility permission they use the text you just copied, and show it before sending.
+- **Clipboard history** — off until you turn it on in **设置 → 历史**. Keeps up to 200 copied texts for 1, 7 or 30 days, encrypted and on this Mac only. The menu-bar icon lists the latest 15: click one to copy it, then press ⌘V. The settings page has search, single deletion and a way to clear everything. See [Privacy](#privacy) for what is skipped and what encryption cannot do.
+- **Out of the way of “quote” buttons** — Antigravity, ChatGPT / Codex, DeepSeek Harness and Claude Cage put a button of their own next to a selection, so the bar goes to the other side there. For any other app, bring it to the front, click the Shizi icon in the menu bar and choose above or below under **在「App」中弹出**.
 - **Three ways to trigger**
   - *Clipboard mode* (default, no permission needed): press ⌘C in any app and the bar appears with the copied text.
   - *Global summon hotkey* (optional, permission-free): press `⌥P`, `⌥Space`, `⌃⌥P`, or `⌘⇧P` to summon the bar on demand.
@@ -90,6 +92,11 @@ Concealed pasteboard types (password managers) are never read.
 - API keys are kept in the macOS keychain, never in `settings.json`. Because the build has no Apple developer signature, macOS may ask for your login password once after an update.
 - Plain `http` is accepted only for this Mac and the local network, and redirects are refused so that a key cannot follow one to another host.
 - Questions and answers are not saved.
+- The clipboard history is off by default, holds text only and never uses the network. The file is encrypted with XChaCha20-Poly1305, its key is a separate keychain item, only your account can read it, and it is left out of Time Machine and Spotlight. A text copied from the history is not handed to your other devices.
+  - Skipped: anything marked hidden, temporary or generated, copies made in a password manager or while a password field has the keyboard (some virtual machines and remote desktops count as one all the time), text handed over from another device, and text that contains a recognisable access key.
+  - Not recognised: a password or one-time code without any mark, and private browser windows. Delete those by hand or pause recording first.
+  - Encryption protects the file and its copies. It does not protect against malware running in your account, which can read the clipboard itself.
+  - If the keychain refuses or the file cannot be decrypted, new texts stay in memory and the old file is left alone until you clear the history.
 
 ## Extensions
 
@@ -113,10 +120,13 @@ and `{popclip full text}` are substituted in place. `javascriptFile` and
 | Settings | `~/Library/Application Support/PopBar/settings.json` |
 | Installed extensions | `~/Library/Application Support/PopBar/Extensions` |
 | API keys | login keychain, item “PopBar AI 接口密钥” |
+| Clipboard history (encrypted) | `~/Library/Application Support/PopBar/History.noindex/history.bin` |
+| Key of the history | login keychain, item “拾字 剪贴板历史密钥” |
 | Launch-at-login agent | `~/Library/LaunchAgents/com.popbar.app.plist` |
 
 Settings are plain JSON; deleting the file restores the defaults.
-Keys stay in the keychain until you delete the interface or use **恢复默认设置**.
+API keys stay in the keychain until you delete the interface or use **恢复默认设置**, which
+turns history recording off but keeps the history. **清空历史** deletes its file and its key.
 
 ## Project layout
 
@@ -127,9 +137,10 @@ src/
   anim.rs            damped spring physics solver and stagger helpers
   bar.rs             floating bar preview and 3×3 practice grid
   lens.rs            practice page header, glass card, selection kinds
-  prefs.rs           the six settings pages and live preview
+  prefs.rs           the seven settings pages and live preview
   prefs/
     ai.rs            interfaces, presets, model list and command editor
+    history.rs       clipboard history: switch, retention, search and list
     reorder.rs       drag-to-reorder geometry, spring insertion line, floating chip
     spectrum.rs      custom color ring, SV square, and color presets
   theme.rs           light/dark palette tokens and system font stack
@@ -141,7 +152,8 @@ src/
   ai.rs              interfaces, commands, both protocols, streaming, error messages
   assist.rs          the state of one AI answer and its result window
   net.rs / net.m     streaming HTTP on NSURLSession
-  secrets.rs         API keys in the macOS keychain
+  secrets.rs         API keys and the history key in the macOS keychain
+  history.rs         the encrypted clipboard history: limits, expiry, filters, storage
   extensions.rs      .popclipext discovery, installation, script running
   clipwatch.rs       pasteboard watcher, idle/keypress counters, pointer helpers
   selectionwatch.rs  Accessibility-based selection watching with idle backoff
@@ -172,7 +184,7 @@ is a macOS-only project, so the CI runs on macOS.
 ### 功能
 
 - **划词试验台**：主窗口打开就是试验台，默认选中「书店」。文字、链接和邮箱示例都可以编辑，切换后再回来，草稿和选区仍在。试验台是一张玻璃卡片，左下角标出选区类型，九个固定位置的命令会随选区亮起；悬停在灰色命令上可查看启用条件。「减少动态效果」保留全部提示，图标不再位移。
-- **设置**：点首页右上角的齿轮或按 ⌘, 进入，操作、扩展、AI、触发与权限、外观、软件各占一页；左上角箭头或 Esc 返回首页。
+- **设置**：点首页右上角的齿轮或按 ⌘, 进入，操作、扩展、AI、历史、触发、外观、软件各占一页；左上角箭头或 Esc 返回首页。
 - **自定义跨 App 浮条**：在「设置 → 操作」按住六点抓手或命令名称拖动，弹簧插入线会跟随缝隙，在目标位置松手即保存，重开后顺序仍在。贴近列表边缘可自动滚动，按 Esc 可取消；也能选中一行后用 ⌥↑ / ⌥↓ 或列表上方箭头微调。行尾胶囊开关只管显隐，首页九格不跟着换位。
 - **毛玻璃原生浮条**：浅色/深色模式下使用 macOS `NSVisualEffectView` 毛玻璃，按下键盘即可顺滑收起。浮条只排出当前能用的命令：选到链接才有「打开链接」，选到邮箱才有「电子邮件」。
 - **指向时放大**：指到的图标像 Dock 一样鼓出玻璃边缘，旁边的略微放大，名字立即显示在外侧。点击范围始终不动。可在「设置 → 外观」关闭；系统开启「减少动态效果」时只保留颜色高亮。
@@ -184,6 +196,8 @@ is a macOS-only project, so the CI runs on macOS.
 - **AI 命令，接口自己定**：自带翻译、改写、总结、解释，可改名、排序、改提示词，最多 8 个。支持任意 OpenAI 或 Anthropic 兼容地址：可选预设（本机 [Magpie](https://github.com/yetone/magpie)、OpenAI、Anthropic、DeepSeek、Kimi、智谱、通义千问、硅基流动、OpenRouter、Ollama、LM Studio），也可自己填写，并能检测协议、读取模型列表、测试连接。
   - 结果在光标旁的玻璃窗里逐步显示，顶部写明发往哪个地址、哪个模型。可替换、拷贝、停止、重试，也可直接换一个命令处理同一段文字；请求失败时可一键打开该接口的设置。
   - 可开启 `⌃⌥1` 至 `⌃⌥8`，选中文字后直接执行对应命令（默认关闭）。没有辅助功能权限时改用刚拷贝的文字，并会先显示内容、由你确认后再发送。
+- **剪贴板历史**：默认关闭，在「设置 → 历史」里打开。最多保留 200 条文字，可选 1、7 或 30 天，加密后只存在这台 Mac。点菜单栏的拾字图标能看到最近 15 条，点一条即拷贝，再按 ⌘V 粘贴；设置页里可以搜索、单条删除和清空。哪些内容不记、加密防不住什么，见下面的「隐私」。
+- **避开「引用」按钮**：反重力、ChatGPT / Codex、DeepSeek Harness 和 Claude Cage 会在选区旁放自己的按钮，浮条在这些 App 里改到另一侧。其他 App 可以单独设置：先切到那个 App，再点菜单栏的拾字图标，在「在「App」中弹出」里选上方或下方。
 - **三种唤起方式**
   - 剪贴板模式（默认，**无需授权**）：在任意 App 里按 ⌘C，操作栏就会出现在光标旁。
   - 全局快捷键模式（可选，**无需授权**）：按 `⌥P` / `⌥Space` / `⌃⌥P` / `⌘⇧P` 随时呼出当前剪贴板文字的操作栏。
@@ -222,11 +236,17 @@ cargo run                  # 开发运行
 - 密钥只存在 macOS 钥匙串，不写入 `settings.json`。本构建没有苹果开发者签名，更新后系统可能要求输入一次登录密码。
 - 普通 `http` 只允许本机和局域网地址；拒绝重定向，避免密钥被带到其他地址。
 - 不保存提问和回答。
+- 剪贴板历史默认关闭，只记文字，不联网。文件用 XChaCha20-Poly1305 加密，密钥单独放在钥匙串里；文件只有你的账户能读，不进 Time Machine 备份和聚焦搜索。从历史里拷贝的内容不会接力到其他设备。
+  - 不记录：标为隐藏、临时或自动生成的内容，在密码管理器里或密码框输入期间的拷贝（有些虚拟机和远程桌面会一直处于这种状态），从其他设备接力来的内容，以及含有明显密钥的文字。
+  - 认不出来：没有任何标记的密码和验证码，以及浏览器的无痕窗口。请手动删除，或先暂停记录。
+  - 加密防的是别人拿到这个文件或它的副本，防不住已经在你账户里运行的恶意程序，它本来就能读剪贴板。
+  - 拿不到钥匙串许可或文件解不开时，新内容只留在内存里，旧文件原样保留，直到你点「清空历史」。
 
 ### 数据位置
 
 - 设置：`~/Library/Application Support/PopBar/settings.json`（纯 JSON，删掉即恢复默认；文件夹沿用旧名，升级后设置不变）
 - 密钥：登录钥匙串中的「PopBar AI 接口密钥」，删除接口或「恢复默认设置」时一并清除
+- 剪贴板历史：`~/Library/Application Support/PopBar/History.noindex/history.bin`（已加密），密钥是登录钥匙串中的「拾字 剪贴板历史密钥」；「清空历史」会把两者都删掉，「恢复默认设置」只停止记录
 - 扩展：`~/Library/Application Support/PopBar/Extensions`
 
 ### 声明

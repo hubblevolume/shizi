@@ -287,6 +287,32 @@ impl HotkeyPreset {
     }
 }
 
+/// Where the bar goes in one app, chosen by the person.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppPlace {
+    /// The bundle identifier.
+    pub app: String,
+    /// Its name when the choice was made, for the settings page.
+    pub name: String,
+    pub below: bool,
+}
+
+/// These show a quote button of their own beside a selection. The bar keeps to the other side.
+const QUOTING_APPS: [&str; 4] = [
+    "com.google.antigravity",
+    "com.openai.codex",
+    "com.deepseek.dsh",
+    "io.github.lee-xeo.claude-cage",
+];
+
+/// The side of the selection for the bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub below: bool,
+    /// Extra distance on the other side, where the app has a button, if the bar must go there.
+    pub reserve: f32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -298,6 +324,8 @@ pub struct Settings {
     pub custom_accent: [u8; 4],
     pub popup_opacity: f32,
     pub popup_under: bool,
+    /// Apps with a side of their own.
+    pub places: Vec<AppPlace>,
     pub show_labels: bool,
     /// Icons swell under the pointer, as in the Dock.
     pub magnify: bool,
@@ -321,6 +349,10 @@ pub struct Settings {
     pub custom_search_url: String,
     pub global_hotkey_enabled: bool,
     pub global_hotkey_preset: HotkeyPreset,
+    /// Remember copied text. Off until the person asks for it.
+    pub history: bool,
+    /// How long it is remembered.
+    pub history_days: u32,
     pub ai: AiSettings,
 }
 
@@ -335,6 +367,7 @@ impl Default for Settings {
             custom_accent: [217, 119, 87, 255],
             popup_opacity: 0.97,
             popup_under: false,
+            places: Vec::new(),
             show_labels: false,
             magnify: true,
             glow: Glow::default(),
@@ -356,6 +389,8 @@ impl Default for Settings {
             custom_search_url: String::new(),
             global_hotkey_enabled: false,
             global_hotkey_preset: HotkeyPreset::default(),
+            history: false,
+            history_days: 7,
             ai: AiSettings::default(),
         }
     }
@@ -470,7 +505,16 @@ impl Settings {
                 });
             }
         }
+        if !crate::history::DAYS.contains(&self.history_days) {
+            self.history_days = 7;
+        }
         self.ai.sanitize();
+        let mut placed: Vec<String> = Vec::new();
+        self.places.retain(|place| {
+            let new = !place.app.is_empty() && !placed.contains(&place.app);
+            placed.push(place.app.clone());
+            new
+        });
         // Extensions keep their saved switch state; make sure every
         // discovered extension has an entry, and drop duplicates.
         let mut seen_extensions: Vec<String> = Vec::new();
@@ -512,6 +556,41 @@ impl Settings {
             }
         }
         changed
+    }
+
+    /// The side for the bar in an app: the person's choice, else away from a quote button the
+    /// app is known to have, else as everywhere.
+    pub fn place_in(&self, app: Option<&str>) -> Place {
+        // A quote button and its distance from the text.
+        const BUTTON: f32 = 44.0;
+        let own = |app: &str| {
+            let chosen = self.places.iter().find(|place| place.app == app);
+            chosen
+                .map(|place| place.below)
+                .or_else(|| QUOTING_APPS.contains(&app).then_some(!self.popup_under))
+        };
+        match app.and_then(own) {
+            Some(below) => Place {
+                below,
+                reserve: BUTTON,
+            },
+            None => Place {
+                below: self.popup_under,
+                reserve: 0.0,
+            },
+        }
+    }
+
+    /// Choose a side for an app; `None` goes back to the automatic one.
+    pub fn set_place(&mut self, app: &str, name: &str, below: Option<bool>) {
+        self.places.retain(|place| place.app != app);
+        if let Some(below) = below {
+            self.places.push(AppPlace {
+                app: app.to_owned(),
+                name: name.to_owned(),
+                below,
+            });
+        }
     }
 
     pub fn extension_enabled(&self, id: &str) -> bool {
@@ -582,27 +661,50 @@ fn settings_path() -> Option<PathBuf> {
     Some(support_dir()?.join("settings.json"))
 }
 
-/// Replace the settings file atomically, so a crash leaves the old or the new one.
 fn write_settings(path: &Path, text: &str) -> bool {
-    use std::io::Write as _;
-
     let Some(dir) = path.parent() else {
         return false;
     };
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let tmp = dir.join(format!("settings.json.tmp.{}", std::process::id()));
-    let write_ok = std::fs::File::create(&tmp).and_then(|mut file| {
-        file.write_all(text.as_bytes())?;
-        let _ = file.sync_all();
-        Ok(())
-    });
-    let saved = write_ok.is_ok() && std::fs::rename(&tmp, path).is_ok();
-    if !saved {
+    std::fs::create_dir_all(dir).is_ok() && replace_file(path, text.as_bytes(), 0o644).is_ok()
+}
+
+/// Replace a file atomically, so a crash leaves the old or the new one.
+pub fn replace_file(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".tmp.{}", std::process::id()));
+    let tmp = path.with_file_name(name);
+    // Left by a crash, it could have other permissions.
+    let _ = std::fs::remove_file(&tmp);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .and_then(|mut file| {
+            file.write_all(data)?;
+            // Some volumes cannot do this at all. A disk that fails is another matter: the
+            // old file must stay.
+            file.sync_all().or_else(|error| {
+                const EIO: i32 = 5;
+                let full = matches!(
+                    error.kind(),
+                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+                );
+                if full || error.raw_os_error() == Some(EIO) {
+                    Err(error)
+                } else {
+                    Ok(())
+                }
+            })
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    saved
+    written
 }
 
 /// One background thread owns the settings file. Only the newest snapshot is kept, so a
@@ -976,6 +1078,33 @@ mod tests {
         assert_eq!(settings.glow, super::Glow::Orange);
         assert_eq!(settings.color_mode, super::ColorMode::Auto);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_bar_keeps_away_from_the_quote_button_of_an_app() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        let side = |s: &Settings, app| (s.place_in(app).below, s.place_in(app).reserve > 0.0);
+        let (chat, notes) = (Some("com.openai.codex"), Some("com.apple.Notes"));
+        assert_eq!(side(&settings, None), (false, false));
+        assert_eq!(side(&settings, notes), (false, false));
+        assert_eq!(side(&settings, chat), (true, true));
+        settings.popup_under = true;
+        assert_eq!(side(&settings, notes), (true, false));
+        assert_eq!(side(&settings, chat), (false, true));
+
+        settings.set_place("com.openai.codex", "ChatGPT", Some(true));
+        settings.set_place("com.openai.codex", "ChatGPT", Some(true));
+        settings.set_place("com.apple.Notes", "备忘录", Some(false));
+        assert_eq!(settings.places.len(), 2);
+        let mut again: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        again.places.push(again.places[0].clone());
+        again.sanitize();
+        assert_eq!(again.places, settings.places);
+        assert_eq!(side(&again, chat), (true, true));
+        assert_eq!(side(&again, notes), (false, true));
+        again.set_place("com.openai.codex", "ChatGPT", None);
+        assert_eq!(side(&again, chat), (false, true));
     }
 
     #[test]

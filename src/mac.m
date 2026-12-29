@@ -81,6 +81,22 @@ uint32_t pb_pid_is_word(uint32_t pid) {
     }
 }
 
+// Returns 0 if the app is gone, has no identifier or the identifier does not fit.
+uint32_t pb_bundle_id(uint32_t pid, char *out, size_t size) {
+    @autoreleasepool {
+        NSString *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid].bundleIdentifier;
+        return app.length && [app getCString:out maxLength:size encoding:NSUTF8StringEncoding];
+    }
+}
+
+// Backups would keep what has been cleared.
+uint32_t pb_exclude_from_backup(const char *path) {
+    @autoreleasepool {
+        NSURL *url = [NSURL fileURLWithPath:@(path)];
+        return url && [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    }
+}
+
 // Never call this from a polling loop. Only an explicit button requests the prompt.
 void pb_prompt_accessibility(void) {
     @autoreleasepool {
@@ -428,20 +444,21 @@ uint32_t pb_hotkey_take_triggered(void) {
 }
 
 // ---------------------------------------------------------------------------
-// API keys: one generic password in the login keychain. Keep in sync with secrets.rs.
+// Generic passwords in the login keychain: one for all API keys, one for the key of the
+// clipboard history. Keep in sync with secrets.rs.
 // ---------------------------------------------------------------------------
 
-static NSMutableDictionary *PBSecretQuery(const char *service) {
+static NSMutableDictionary *PBSecretQuery(const char *service, const char *account) {
     return [@{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrService: @(service),
-        (__bridge id)kSecAttrAccount: @"api-keys",
+        (__bridge id)kSecAttrAccount: @(account),
     } mutableCopy];
 }
 
-int32_t pb_secret_read(const char *service, uint8_t **bytes, size_t *length) {
+int32_t pb_secret_read(const char *service, const char *account, uint8_t **bytes, size_t *length) {
     @autoreleasepool {
-        NSMutableDictionary *query = PBSecretQuery(service);
+        NSMutableDictionary *query = PBSecretQuery(service, account);
         query[(__bridge id)kSecReturnData] = @YES;
         query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
         CFTypeRef found = NULL;
@@ -456,21 +473,22 @@ int32_t pb_secret_read(const char *service, uint8_t **bytes, size_t *length) {
     }
 }
 
-int32_t pb_secret_write(const char *service, const uint8_t *bytes, size_t length) {
+int32_t pb_secret_write(const char *service, const char *account, const char *label,
+                        const uint8_t *bytes, size_t length) {
     @autoreleasepool {
         NSData *data = [NSData dataWithBytes:bytes length:length];
-        NSMutableDictionary *query = PBSecretQuery(service);
+        NSMutableDictionary *query = PBSecretQuery(service, account);
         OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query,
                                         (__bridge CFDictionaryRef)@{(__bridge id)kSecValueData: data});
         if (status != errSecItemNotFound) return status;
         query[(__bridge id)kSecValueData] = data;
-        query[(__bridge id)kSecAttrLabel] = @"PopBar AI 接口密钥";
+        query[(__bridge id)kSecAttrLabel] = @(label);
         return SecItemAdd((__bridge CFDictionaryRef)query, NULL);
     }
 }
 
-int32_t pb_secret_delete(const char *service) {
-    @autoreleasepool { return SecItemDelete((__bridge CFDictionaryRef)PBSecretQuery(service)); }
+int32_t pb_secret_delete(const char *service, const char *account) {
+    @autoreleasepool { return SecItemDelete((__bridge CFDictionaryRef)PBSecretQuery(service, account)); }
 }
 
 void pb_secret_free(uint8_t *bytes, size_t length) {

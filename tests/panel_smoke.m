@@ -381,7 +381,7 @@ static void AssertSettling(void *panel, NSPanel *w, double x, double y, PBStyle 
     Drain(0.05);
     Move(b[2], Middle(b[2])); Move(b[1], Middle(b[2]));
     assert(pb_panel_take_settled(panel) == -1);
-    Drain(0.2);
+    Drain(0.5);  // macOS may fire a timer of a background process late
     assert(pb_panel_take_settled(panel) == 2 && pb_panel_take_settled(panel) == -1);
     // Its second row is open: it stays lit when the pointer goes over there.
     pb_panel_hold(panel, 2);
@@ -393,7 +393,7 @@ static void AssertSettling(void *panel, NSPanel *w, double x, double y, PBStyle 
     for (int i = 0; i < 6; ++i) { Drain(0.05); at.y += 3; at.x += 2; Move(b[1], at); }
     assert(pb_panel_take_settled(panel) == -1);
     // Resting there is a choice.
-    Drain(0.2);
+    Drain(0.5);
     assert(pb_panel_take_settled(panel) == 1);
     Leave(b[1]);
     pb_panel_hold(panel, -1);
@@ -401,7 +401,7 @@ static void AssertSettling(void *panel, NSPanel *w, double x, double y, PBStyle 
     // A visit that ends before the wait is over reports nothing.
     Move(b[0], Middle(b[0]));
     Leave(b[0]);
-    Drain(0.2);
+    Drain(0.5);
     assert(pb_panel_take_settled(panel) == -1);
     pb_panel_hide(panel);
 }

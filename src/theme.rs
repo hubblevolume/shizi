@@ -11,6 +11,7 @@ use egui::{
 /// The ramp is opaque and is what `mix` and contrast checks work with. The
 /// `glass_*` tones are only ever painted: they let the blurred desktop through,
 /// or repeat the opaque ramp when there is no blur behind the window.
+#[derive(Clone)]
 pub struct Palette {
     pub dark: bool,
     pub window_bg: Color32,

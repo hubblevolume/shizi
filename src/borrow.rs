@@ -4,6 +4,7 @@
 use crate::{clipwatch, mac};
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long an app may take to copy.
@@ -17,6 +18,10 @@ const LATE: Duration = Duration::from_secs(3);
 static TURN: AtomicU32 = AtomicU32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static RESTORED: AtomicI64 = AtomicI64::new(-1);
+/// The change counts of the last borrowing: before it, and with the app's text.
+static TAKEN: Mutex<(i64, i64)> = Mutex::new((-1, -1));
+/// Overdue copies that are still being waited for.
+static OVERDUE: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the clipboard is lent to an app right now. Look at it again afterwards.
 pub fn active() -> bool {
@@ -26,6 +31,18 @@ pub fn active() -> bool {
 /// Whether this clipboard content is what PopBar put back, not a copy by the person.
 pub fn put_back(count: i64) -> bool {
     RESTORED.load(Ordering::SeqCst) == count
+}
+
+/// Whether this clipboard content was an app's answer to PopBar, not a copy by the person.
+/// Only final once [`overdue`] says no.
+pub fn taken(count: i64) -> bool {
+    let (before, copied) = *TAKEN.lock().unwrap_or_else(PoisonError::into_inner);
+    before < count && count <= copied
+}
+
+/// Whether an app that did not copy in time may still do so.
+pub fn overdue() -> bool {
+    OVERDUE.load(Ordering::SeqCst) != 0
 }
 
 /// What may be tried in an app.
@@ -165,9 +182,16 @@ impl Saved {
     /// is touched.
     fn finish(self, before: i64, copied: i64) -> Option<String> {
         let mut restored = -1;
+        if copied != before {
+            *TAKEN.lock().unwrap_or_else(PoisonError::into_inner) = (before, copied);
+        }
         let text = unsafe { pb_borrow_end(self.0, before, copied, &mut restored) };
         if restored >= 0 {
             RESTORED.store(restored, Ordering::SeqCst);
+        } else if copied != before {
+            // What was read for PopBar had to stay on the clipboard. It is no copy by the
+            // person either.
+            RESTORED.store(copied, Ordering::SeqCst);
         }
         if text.is_null() {
             return None;
@@ -216,10 +240,12 @@ pub fn selection(
         None => {
             // Usually nothing was selected. If the text does arrive late, it still must not
             // stay on the clipboard.
+            OVERDUE.fetch_add(1, Ordering::SeqCst);
             std::thread::spawn(move || {
                 let newer = move || TURN.load(Ordering::SeqCst) != turn;
                 let copied = wait(before, asked, LATE, &newer).unwrap_or(before);
                 saved.finish(before, copied);
+                OVERDUE.fetch_sub(1, Ordering::SeqCst);
             });
             None
         }

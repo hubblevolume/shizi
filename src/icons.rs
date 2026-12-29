@@ -22,6 +22,7 @@ pub enum Glyph {
     Back,
     Up,
     Down,
+    Close,
 }
 
 impl From<ActionId> for Glyph {
@@ -71,6 +72,7 @@ impl Glyph {
             Self::Back => c"chevron.left",
             Self::Up => c"chevron.up",
             Self::Down => c"chevron.down",
+            Self::Close => c"xmark",
         }
     }
 }
@@ -414,6 +416,10 @@ impl Glyph {
             Self::Back => &[Path(&[(14.8, 5.2), (8.0, 12.0), (14.8, 18.8)], 0.8)],
             Self::Up => &[Path(&[(5.6, 15.2), (12.0, 8.8), (18.4, 15.2)], 0.8)],
             Self::Down => &[Path(&[(5.6, 8.8), (12.0, 15.2), (18.4, 8.8)], 0.8)],
+            Self::Close => &[
+                Path(&[(7.0, 7.0), (17.0, 17.0)], 0.0),
+                Path(&[(17.0, 7.0), (7.0, 17.0)], 0.0),
+            ],
             Self::Puzzle | Self::Translate => return None,
         })
     }
@@ -795,6 +801,7 @@ mod tests {
             Glyph::Back,
             Glyph::Up,
             Glyph::Down,
+            Glyph::Close,
         ] {
             const SIDE: usize = 96;
             let mut mask = vec![0; SIDE * SIDE * 4];

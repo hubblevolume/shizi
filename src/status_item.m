@@ -1,12 +1,25 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#include <string.h>
+#include <unistd.h>
 #include "status_item.h"
 
 @interface PBStatusController : NSObject <NSMenuDelegate>
 @property(nonatomic, weak) NSWindow *window;
 @property(nonatomic, strong) NSStatusItem *item;
 @property(nonatomic, strong) NSMenuItem *modeItem;
+@property(nonatomic, strong) NSMenuItem *historyItem;
+@property(nonatomic, strong) NSMenuItem *placeItem;
+@property(nonatomic, copy) NSArray<NSArray *> *history; // [number, title, detail]
+@property(nonatomic, copy) NSString *historyNote;
+@property(nonatomic) BOOL recording;
+@property(nonatomic, copy) NSDictionary<NSString *, NSNumber *> *places; // app: below
+// The app the open menu is about, and the one a place was chosen for.
+@property(nonatomic, copy) NSString *menuApp;
+@property(nonatomic, copy) NSString *menuAppName;
+@property(nonatomic, copy) NSString *placeApp;
+@property(nonatomic, copy) NSString *placeAppName;
 @property(nonatomic, strong) id activationObserver;
 @property(nonatomic) void (*wake)(void *);
 @property(nonatomic) void *context;
@@ -16,20 +29,30 @@
 - (void)selectItem:(NSMenuItem *)sender;
 @end
 
+static void PBFillHistory(PBStatusController *controller);
+static void PBFillPlaces(PBStatusController *controller);
+
 @implementation PBStatusController
 - (void)selectItem:(NSMenuItem *)sender {
     _command = (int32_t)sender.tag;
+    _placeApp = _menuApp;
+    _placeAppName = _menuAppName;
     if (_wake) _wake(_context);
 }
 
 - (void)menuWillOpen:(NSMenu *)menu {
-    (void)menu;
-    _menuOpen = YES;
+    if (menu == _item.menu) _menuOpen = YES;
 }
 
 - (void)menuDidClose:(NSMenu *)menu {
-    (void)menu;
-    _menuOpen = NO;
+    if (menu == _item.menu) _menuOpen = NO;
+}
+
+// Built when it opens, so that nothing moves under the pointer.
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if (menu != _item.menu) return;
+    PBFillHistory(self);
+    PBFillPlaces(self);
 }
 @end
 
@@ -85,6 +108,7 @@ static NSImage *PBStatusImage(void) {
 }
 
 static NSImage *PBMenuSymbol(NSString *name) {
+    if (!name) return nil;
     if (@available(macOS 11.0, *)) {
         NSImage *image = [NSImage imageWithSystemSymbolName:name
                                    accessibilityDescription:nil];
@@ -101,6 +125,57 @@ static NSMenuItem *PBMenuItem(NSString *title, NSString *symbol, NSInteger comma
     item.target = controller;
     item.tag = command;
     item.image = PBMenuSymbol(symbol);
+    return item;
+}
+
+static void PBFillHistory(PBStatusController *controller) {
+    NSMenu *menu = controller.historyItem.submenu;
+    [menu removeAllItems];
+    NSUInteger place = 0;
+    for (NSArray *entry in controller.history) {
+        NSInteger number = [entry[0] integerValue];
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:entry[1] action:@selector(selectItem:)
+                                               keyEquivalent:++place <= 9 ? @(place).stringValue : @""];
+        item.keyEquivalentModifierMask = 0;
+        item.target = controller;
+        item.tag = PBStatusHistoryItem + number;
+        item.toolTip = entry[2];
+        [menu addItem:item];
+    }
+    if (controller.historyNote.length || !place) {
+        NSString *words = controller.historyNote.length ? controller.historyNote
+            : controller.recording ? @"还没有内容" : @"没有开启记录";
+        NSMenuItem *note = [[NSMenuItem alloc] initWithTitle:words action:nil keyEquivalent:@""];
+        note.enabled = NO;
+        [menu addItem:note];
+    }
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItem:PBMenuItem(@"全部历史…", @"clock", PBStatusHistoryPage, controller)];
+    NSMenuItem *record = PBMenuItem(@"记录剪贴板", @"record.circle", PBStatusHistoryToggle, controller);
+    record.state = controller.recording ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:record];
+}
+
+static void PBFillPlaces(PBStatusController *controller) {
+    // Opening this menu leaves the app in front as it is.
+    NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+    BOOL other = app.bundleIdentifier.length && app.processIdentifier != getpid();
+    controller.placeItem.hidden = !other;
+    controller.menuApp = other ? app.bundleIdentifier : nil;
+    controller.menuAppName = other ? (app.localizedName ?: app.bundleIdentifier) : nil;
+    if (!other) return;
+    controller.placeItem.title = [NSString stringWithFormat:@"在「%@」中弹出", controller.menuAppName];
+    NSNumber *below = controller.places[controller.menuApp];
+    NSInteger chosen = !below ? PBStatusPlaceAuto : below.boolValue ? PBStatusPlaceBelow : PBStatusPlaceAbove;
+    for (NSMenuItem *item in controller.placeItem.submenu.itemArray) {
+        item.state = item.tag == chosen ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+}
+
+static NSMenuItem *PBSubmenu(NSString *title, NSString *symbol) {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+    item.image = PBMenuSymbol(symbol);
+    item.submenu = [[NSMenu alloc] initWithTitle:title];
     return item;
 }
 
@@ -128,6 +203,14 @@ void *pb_status_create(void *ns_view, void (*wake)(void *), void *context) {
         NSMenuItem *settings = PBMenuItem(@"设置…", @"gearshape", PBStatusSettings, controller);
         settings.keyEquivalent = @",";
         [menu addItem:settings];
+        [menu addItem:NSMenuItem.separatorItem];
+        controller.historyItem = PBSubmenu(@"剪贴板历史", @"doc.on.clipboard");
+        [menu addItem:controller.historyItem];
+        controller.placeItem = PBSubmenu(@"弹出位置", @"arrow.up.and.down");
+        [controller.placeItem.submenu addItem:PBMenuItem(@"自动", nil, PBStatusPlaceAuto, controller)];
+        [controller.placeItem.submenu addItem:PBMenuItem(@"选区上方", nil, PBStatusPlaceAbove, controller)];
+        [controller.placeItem.submenu addItem:PBMenuItem(@"选区下方", nil, PBStatusPlaceBelow, controller)];
+        [menu addItem:controller.placeItem];
         [menu addItem:NSMenuItem.separatorItem];
         controller.modeItem = PBMenuItem(@"仅在菜单栏显示", @"menubar.rectangle",
                                          PBStatusToggleMode, controller);
@@ -213,6 +296,42 @@ int32_t pb_status_take_command(void *handle) {
     int32_t command = controller.command;
     controller.command = 0;
     return command;
+}
+
+void pb_status_set_history(void *handle, uint32_t recording, const char *note,
+                           const PBHistoryItem *items, size_t count) {
+    @autoreleasepool {
+        PBStatusController *controller = (__bridge PBStatusController *)handle;
+        NSMutableArray *entries = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; ++i) {
+            NSString *title = @(items[i].title), *detail = @(items[i].detail);
+            if (title && detail) [entries addObject:@[@(items[i].number), title, detail]];
+        }
+        controller.history = entries;
+        controller.historyNote = @(note);
+        controller.recording = recording != 0;
+    }
+}
+
+void pb_status_set_places(void *handle, const PBPlaceRule *rules, size_t count) {
+    @autoreleasepool {
+        PBStatusController *controller = (__bridge PBStatusController *)handle;
+        NSMutableDictionary *places = [NSMutableDictionary dictionaryWithCapacity:count];
+        for (size_t i = 0; i < count; ++i) {
+            NSString *app = @(rules[i].app);
+            if (app) places[app] = @(rules[i].below != 0);
+        }
+        controller.places = places;
+    }
+}
+
+uint32_t pb_status_place_app(void *handle, char *app, size_t app_size, char *name, size_t name_size) {
+    @autoreleasepool {
+        PBStatusController *controller = (__bridge PBStatusController *)handle;
+        return controller.placeApp && controller.placeAppName &&
+            [controller.placeApp getCString:app maxLength:app_size encoding:NSUTF8StringEncoding] &&
+            [controller.placeAppName getCString:name maxLength:name_size encoding:NSUTF8StringEncoding];
+    }
 }
 
 void pb_status_prepare_hidden_start(void *handle) {

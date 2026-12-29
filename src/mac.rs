@@ -1,5 +1,5 @@
 use crate::bar::{BarColors, BarItem, RowLayout};
-use crate::model::{Glow, PopupConfig};
+use crate::model::{AppPlace, Glow, PopupConfig};
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::TCFType;
 use core_foundation::string::CFString;
@@ -42,10 +42,28 @@ struct Style {
     glow_count: u32,
 }
 
+#[repr(C)]
+struct HistoryItem {
+    number: u32,
+    title: *const c_char,
+    detail: *const c_char,
+}
+
+#[repr(C)]
+struct PlaceRule {
+    app: *const c_char,
+    below: u32,
+}
+
 extern "C" {
     fn pb_track_frontmost_app();
     fn pb_foreground_pid() -> i32;
     fn pb_pid_is_word(pid: u32) -> u32;
+    fn pb_bundle_id(pid: u32, out: *mut c_char, size: usize) -> u32;
+    fn pb_history_may_keep() -> u32;
+    fn pb_keeps_secrets(pid: i32) -> u32;
+    fn pb_clipboard_set_local(text: *const c_char) -> i64;
+    fn pb_exclude_from_backup(path: *const c_char) -> u32;
     fn pb_prompt_accessibility();
     fn pb_clipboard_count() -> i64;
     fn pb_clipboard_has_public_text() -> u32;
@@ -76,6 +94,21 @@ extern "C" {
     fn pb_status_destroy(handle: *mut c_void);
     fn pb_status_set_mode(handle: *mut c_void, only: u32) -> u32;
     fn pb_status_take_command(handle: *mut c_void) -> i32;
+    fn pb_status_set_history(
+        handle: *mut c_void,
+        recording: u32,
+        note: *const c_char,
+        items: *const HistoryItem,
+        count: usize,
+    );
+    fn pb_status_set_places(handle: *mut c_void, rules: *const PlaceRule, count: usize);
+    fn pb_status_place_app(
+        handle: *mut c_void,
+        app: *mut c_char,
+        app_size: usize,
+        name: *mut c_char,
+        name_size: usize,
+    ) -> u32;
     fn pb_status_prepare_hidden_start(handle: *mut c_void);
     fn pb_status_open_window(handle: *mut c_void);
     fn pb_restore_regular_activation();
@@ -129,6 +162,40 @@ pub fn foreground_pid() -> Option<u32> {
 
 pub fn is_word(pid: u32) -> bool {
     unsafe { pb_pid_is_word(pid) != 0 }
+}
+
+fn read_buffer(buffer: &[u8]) -> Option<String> {
+    let text = CStr::from_bytes_until_nul(buffer).ok()?.to_str().ok()?;
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+pub fn bundle_id(pid: u32) -> Option<String> {
+    let mut app = [0u8; 256];
+    let found = pid != 0 && unsafe { pb_bundle_id(pid, app.as_mut_ptr().cast(), app.len()) } != 0;
+    found.then(|| read_buffer(&app))?
+}
+
+/// Whether the text on the clipboard may go into the history, going by its labels.
+pub fn history_may_keep() -> bool {
+    unsafe { pb_history_may_keep() != 0 }
+}
+
+/// Whether an app is a password manager.
+pub fn keeps_secrets(pid: u32) -> bool {
+    unsafe { pb_keeps_secrets(pid as i32) != 0 }
+}
+
+/// Copy a text for this Mac only. Returns the change count.
+pub fn copy_local(text: &str) -> Option<i64> {
+    let text = CString::new(text).ok()?;
+    let count = unsafe { pb_clipboard_set_local(text.as_ptr()) };
+    (count >= 0).then_some(count)
+}
+
+pub fn exclude_from_backup(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    CString::new(path.as_os_str().as_bytes())
+        .is_ok_and(|path| unsafe { pb_exclude_from_backup(path.as_ptr()) != 0 })
 }
 
 pub fn prompt_accessibility() {
@@ -353,12 +420,29 @@ impl Glass {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StatusCommand {
     Open,
     Settings,
     ToggleMode,
     Quit,
+    HistoryPage,
+    HistoryToggle,
+    /// Copy the item with this number.
+    HistoryItem(u32),
+    /// Put the bar on one side of the selection in an app; `None` leaves it to PopBar.
+    Place {
+        app: String,
+        name: String,
+        below: Option<bool>,
+    },
+}
+
+/// One line of the history in the menu.
+pub struct HistoryLine {
+    pub number: u32,
+    pub title: String,
+    pub detail: String,
 }
 
 pub struct StatusItem {
@@ -403,8 +487,78 @@ impl StatusItem {
             2 => Some(StatusCommand::Settings),
             3 => Some(StatusCommand::ToggleMode),
             4 => Some(StatusCommand::Quit),
+            5 => Some(StatusCommand::HistoryPage),
+            6 => Some(StatusCommand::HistoryToggle),
+            7 => self.place(None),
+            8 => self.place(Some(false)),
+            9 => self.place(Some(true)),
+            item @ 1000.. => Some(StatusCommand::HistoryItem(item as u32 - 1000)),
             _ => None,
         }
+    }
+
+    fn place(&self, below: Option<bool>) -> Option<StatusCommand> {
+        let (mut app, mut name) = ([0u8; 256], [0u8; 512]);
+        let known = unsafe {
+            pb_status_place_app(
+                self.handle.as_ptr(),
+                app.as_mut_ptr().cast(),
+                app.len(),
+                name.as_mut_ptr().cast(),
+                name.len(),
+            )
+        };
+        (known != 0).then_some(())?;
+        Some(StatusCommand::Place {
+            app: read_buffer(&app)?,
+            name: read_buffer(&name)?,
+            below,
+        })
+    }
+
+    /// The history as the menu shows it the next time it opens. `note` replaces the words
+    /// for an empty list.
+    pub fn set_history(&self, recording: bool, note: &str, lines: &[HistoryLine]) {
+        let note = cstring(note);
+        let words: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                // The detail keeps its line breaks.
+                let detail = CString::new(line.detail.replace('\0', " ")).unwrap_or_default();
+                (line.number, cstring(&line.title), detail)
+            })
+            .collect();
+        let items: Vec<_> = words
+            .iter()
+            .map(|(number, title, detail)| HistoryItem {
+                number: *number,
+                title: title.as_ptr(),
+                detail: detail.as_ptr(),
+            })
+            .collect();
+        unsafe {
+            pb_status_set_history(
+                self.handle.as_ptr(),
+                u32::from(recording),
+                note.as_ptr(),
+                items.as_ptr(),
+                items.len(),
+            )
+        }
+    }
+
+    /// The apps with a side of their own, for the tick in the menu.
+    pub fn set_places(&self, places: &[AppPlace]) {
+        let apps: Vec<_> = places.iter().map(|place| cstring(&place.app)).collect();
+        let rules: Vec<_> = apps
+            .iter()
+            .zip(places)
+            .map(|(app, place)| PlaceRule {
+                app: app.as_ptr(),
+                below: u32::from(place.below),
+            })
+            .collect();
+        unsafe { pb_status_set_places(self.handle.as_ptr(), rules.as_ptr(), rules.len()) }
     }
 }
 

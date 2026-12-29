@@ -7,6 +7,7 @@ mod bar;
 mod borrow;
 mod clipwatch;
 mod extensions;
+mod history;
 mod icons;
 mod lens;
 mod login;
@@ -96,6 +97,7 @@ fn main() -> eframe::Result<()> {
                 "ai" | "ai-list" | "ai-presets" | "ai-form" => Some(prefs::Section::Ai),
                 "trigger" => Some(prefs::Section::Trigger),
                 "appearance" => Some(prefs::Section::Appearance),
+                "history" => Some(prefs::Section::History),
                 "software" => Some(prefs::Section::Software),
                 _ => None,
             };
@@ -164,6 +166,7 @@ fn main() -> eframe::Result<()> {
     };
     let settings = if capturing {
         let mut settings = model::Settings::fresh();
+        settings.history = shot_section == Some(prefs::Section::History);
         if shot_provider {
             for (id, tail) in [("magpie", ""), ("deepseek", "7f3a")] {
                 let preset = ai::find_preset(id).expect("a known preset");
